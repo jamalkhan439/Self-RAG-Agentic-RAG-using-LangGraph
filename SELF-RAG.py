@@ -18,12 +18,10 @@ docs = (PyPDFLoader("./documents/ML Book.pdf").load())
 chunks = RecursiveCharacterTextSplitter(
     chunk_size=600, chunk_overlap=150
 ).split_documents(docs)
-
 embeddings = OpenAIEmbeddings(model="text-embedding-3-large")
 vector_store = FAISS.from_documents(chunks, embeddings)
 retriever = vector_store.as_retriever(search_kwargs={"k": 4})
-
-llm = ChatOpenAI(model="gpt-5.6-luna", temperature=0)
+llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
 
 
 # -----------------------------
@@ -43,13 +41,14 @@ class State(TypedDict):
     answer: str
 
     # Post-generation verification
-    is_supported: Literal["fully_supported", "partially_supported", "no_support"]
+    issup: Literal["fully_supported", "partially_supported", "no_support"]
     evidence: List[str]
 
     retries: int
 
-    is_useful: Literal["useful", "not_useful"]
+    isuse: Literal["useful", "not_useful"]
     use_reason: str
+
 
 # -----------------------------
 # 1) Decide retrieval
@@ -59,6 +58,7 @@ class RetrieveDecision(BaseModel):
         ...,
         description="True if external documents are needed to answer reliably, else False."
     )
+
 
 decide_retrieval_prompt = ChatPromptTemplate.from_messages(
     [
@@ -77,14 +77,17 @@ decide_retrieval_prompt = ChatPromptTemplate.from_messages(
 
 should_retrieve_llm = llm.with_structured_output(RetrieveDecision)
 
+
 def decide_retrieval(state: State):
     decision: RetrieveDecision = should_retrieve_llm.invoke(
         decide_retrieval_prompt.format_messages(question=state["question"])
     )
     return {"need_retrieval": decision.should_retrieve}
 
+
 def route_after_decide(state: State) -> Literal["generate_direct", "retrieve"]:
     return "retrieve" if state["need_retrieval"] else "generate_direct"
+
 
 # -----------------------------
 # 2) Direct answer (no retrieval)
@@ -100,9 +103,12 @@ direct_generation_prompt = ChatPromptTemplate.from_messages(
         ("human", "{question}"),
     ]
 )
+
+
 def generate_direct(state: State):
     out = llm.invoke(direct_generation_prompt.format_messages(question=state["question"]))
     return {"answer": out.content}
+
 
 # -----------------------------
 # 3) Retrieve
@@ -110,6 +116,7 @@ def generate_direct(state: State):
 def retrieve(state: State):
     q = state.get("retrieval_query") or state["question"]
     return {"docs": retriever.invoke(q)}
+
 
 # -----------------------------
 # 4) Relevance filter (strict)
@@ -119,6 +126,7 @@ class RelevanceDecision(BaseModel):
         ...,
         description="True ONLY if the document contains info that can directly answer the question."
     )
+
 
 is_relevant_prompt = ChatPromptTemplate.from_messages(
     [
@@ -140,8 +148,8 @@ is_relevant_prompt = ChatPromptTemplate.from_messages(
     ]
 )
 
-
 relevance_llm = llm.with_structured_output(RelevanceDecision)
+
 
 def is_relevant(state: State):
     relevant_docs: List[Document] = []
@@ -156,10 +164,12 @@ def is_relevant(state: State):
             relevant_docs.append(doc)
     return {"relevant_docs": relevant_docs}
 
+
 def route_after_relevance(state: State) -> Literal["generate_from_context", "no_answer_found"]:
     if state.get("relevant_docs") and len(state["relevant_docs"]) > 0:
         return "generate_from_context"
     return "no_answer_found"
+
 
 # -----------------------------
 # 5) Generate from context
@@ -177,6 +187,8 @@ rag_generation_prompt = ChatPromptTemplate.from_messages(
         ("human", "Question:\n{question}\n\nContext:\n{context}"),
     ]
 )
+
+
 def generate_from_context(state: State):
     context = "\n\n---\n\n".join([d.page_content for d in state.get("relevant_docs", [])]).strip()
     if not context:
@@ -186,17 +198,20 @@ def generate_from_context(state: State):
     )
     return {"answer": out.content, "context": context}
 
+
 def no_answer_found(state: State):
     return {"answer": "No answer found.", "context": ""}
+
 
 # -----------------------------
 # 6) IsSUP verify + revise loop
 # -----------------------------
 class IsSUPDecision(BaseModel):
-    is_supported: Literal["fully_supported", "partially_supported", "no_support"]
+    issup: Literal["fully_supported", "partially_supported", "no_support"]
     evidence: List[str] = Field(default_factory=list)
 
-is_supported_prompt = ChatPromptTemplate.from_messages(
+
+issup_prompt = ChatPromptTemplate.from_messages(
     [
         (
             "system",
@@ -232,9 +247,10 @@ is_supported_prompt = ChatPromptTemplate.from_messages(
 
 issup_llm = llm.with_structured_output(IsSUPDecision)
 
+
 def is_sup(state: State):
     decision: IsSUPDecision = issup_llm.invoke(
-        is_supported_prompt.format_messages(
+        issup_prompt.format_messages(
             question=state["question"],
             answer=state.get("answer", ""),
             context=state.get("context", ""),
@@ -242,7 +258,9 @@ def is_sup(state: State):
     )
     return {"issup": decision.issup, "evidence": decision.evidence}
 
-MAX_RETRIES = 3
+
+MAX_RETRIES = 10
+
 
 def route_after_issup(state: State) -> Literal["accept_answer", "revise_answer"]:
     # fully supported -> move forward to IsUSE (via "accept_answer" label)
@@ -253,8 +271,11 @@ def route_after_issup(state: State) -> Literal["accept_answer", "revise_answer"]
         return "accept_answer"  # will go to is_use, then likely not_useful -> no_answer_found
 
     return "revise_answer"
+
+
 def accept_answer(state: State):
-    return {}  # keep answer as it is
+    return {}  # keep answer as-is
+
 
 revise_prompt = ChatPromptTemplate.from_messages(
     [
@@ -281,7 +302,6 @@ revise_prompt = ChatPromptTemplate.from_messages(
 )
 
 
-
 def revise_answer(state: State):
     out = llm.invoke(
         revise_prompt.format_messages(
@@ -295,9 +315,11 @@ def revise_answer(state: State):
         "retries": state.get("retries", 0) + 1,  # ✅ increment
     }
 
+
 class IsUSEDecision(BaseModel):
     isuse: Literal["useful", "not_useful"]
     reason: str = Field(..., description="Short reason in 1 line.")
+
 
 isuse_prompt = ChatPromptTemplate.from_messages(
     [
@@ -324,6 +346,7 @@ isuse_prompt = ChatPromptTemplate.from_messages(
 
 isuse_llm = llm.with_structured_output(IsUSEDecision)
 
+
 def is_use(state: State):
     decision: IsUSEDecision = isuse_llm.invoke(
         isuse_prompt.format_messages(
@@ -333,7 +356,9 @@ def is_use(state: State):
     )
     return {"isuse": decision.isuse, "use_reason": decision.reason}
 
+
 MAX_REWRITE_TRIES = 3  # tune (2–4 is usually fine)
+
 
 def route_after_isuse(state: State) -> Literal["END", "rewrite_question", "no_answer_found"]:
     if state.get("isuse") == "useful":
@@ -344,11 +369,13 @@ def route_after_isuse(state: State) -> Literal["END", "rewrite_question", "no_an
 
     return "rewrite_question"
 
+
 class RewriteDecision(BaseModel):
     retrieval_query: str = Field(
         ...,
         description="Rewritten query optimized for vector retrieval against internal company PDFs."
     )
+
 
 rewrite_for_retrieval_prompt = ChatPromptTemplate.from_messages(
     [
@@ -377,9 +404,8 @@ rewrite_for_retrieval_prompt = ChatPromptTemplate.from_messages(
     ]
 )
 
-
-
 rewrite_llm = llm.with_structured_output(RewriteDecision)
+
 
 def rewrite_question(state: State):
     decision: RewriteDecision = rewrite_llm.invoke(
@@ -389,14 +415,16 @@ def rewrite_question(state: State):
             answer=state.get("answer", ""),
         )
     )
+
     return {
-            "retrieval_query": decision.retrieval_query,
-            "rewrite_tries": state.get("rewrite_tries", 0) + 1,
-            # ✅ optional: reset these so next pass is clean
-            "docs": [],
-            "relevant_docs": [],
-            "context": "",
-        }
+        "retrieval_query": decision.retrieval_query,
+        "rewrite_tries": state.get("rewrite_tries", 0) + 1,
+        # ✅ optional: reset these so next pass is clean
+        "docs": [],
+        "relevant_docs": [],
+        "context": "",
+    }
+
 
 # -----------------------------
 # Build graph (UPDATED: IsUSE -> if not useful -> rewrite -> retrieve; else END)
@@ -460,7 +488,7 @@ g.add_conditional_edges(
     "is_sup",
     route_after_issup,
     {
-        "accept_answer": "is_use",      # fully_supported (or max retries) -> go to IsUSE
+        "accept_answer": "is_use",  # fully_supported (or max retries) -> go to IsUSE
         "revise_answer": "revise_answer",
     },
 )
@@ -488,14 +516,13 @@ g.add_edge("rewrite_question", "retrieve")
 
 app = g.compile()
 
-
 # -----------------------------
 # Run the graph
 # -----------------------------
 initial_state = {
-    "question": "What is machine learning",
-    "retrieval_query": "What is the refund policy of DSwithBappy",  # ✅ important
-    "rewrite_tries": 0,                                        # ✅ important
+    "question": "Who is the author of the book",
+    "retrieval_query": "",  # ✅ important
+    "rewrite_tries": 0,  # ✅ important
     "docs": [],
     "relevant_docs": [],
     "context": "",
@@ -505,7 +532,7 @@ initial_state = {
     "retries": 0,
     "isuse": "not_useful",
     "use_reason": "",
- }
+}
 
 
 result = app.invoke(
@@ -529,51 +556,35 @@ print("\nRetrieval:")
 print("  Total retrieved docs:", len(result.get("docs", []) or []))
 print("  Relevant docs:", len(result.get("relevant_docs", []) or []))
 
-# Optional: show sources/pages for relevant docs
-relevant_docs = result.get("relevant_docs", []) or []
-if relevant_docs:
-    print("\nRelevant docs (source/page):")
-    for i, d in enumerate(relevant_docs, 1):
-        src = (d.metadata or {}).get("source", "unknown")
-        page = (d.metadata or {}).get("page", None)
-        title = (d.metadata or {}).get("title", "")
-        extra = f", title={title}" if title else ""
-        if page is not None:
-            print(f"  {i}. source={src}, page={page}{extra}")
-        else:
-            print(f"  {i}. source={src}{extra}")
-
-print("\nVerification (IsSUP):")
-print("  issup:", result.get("issup"))
-evidence = result.get("evidence", []) or []
-if evidence:
-    print("  evidence:")
-    for e in evidence:
-        print("   -", e)
-else:
-    print("  evidence: (none)")
-
-print("\nUsefulness (IsUSE):")
-print("  isuse:", result.get("isuse"))
-print("  reason:", result.get("use_reason", ""))
+# # Optional: show sources/pages for relevant docs
+# relevant_docs = result.get("relevant_docs", []) or []
+# if relevant_docs:
+#     print("\nRelevant docs (source/page):")
+#     for i, d in enumerate(relevant_docs, 1):
+#         src = (d.metadata or {}).get("source", "unknown")
+#         page = (d.metadata or {}).get("page", None)
+#         title = (d.metadata or {}).get("title", "")
+#         extra = f", title={title}" if title else ""
+#         if page is not None:
+#             print(f"  {i}. source={src}, page={page}{extra}")
+#         else:
+#             print(f"  {i}. source={src}{extra}")
+#
+# print("\nVerification (IsSUP):")
+# print("  issup:", result.get("issup"))
+# evidence = result.get("evidence", []) or []
+# if evidence:
+#     print("  evidence:")
+#     for e in evidence:
+#         print("   -", e)
+# else:
+#     print("  evidence: (none)")
+#
+# print("\nUsefulness (IsUSE):")
+# print("  isuse:", result.get("isuse"))
+# print("  reason:", result.get("use_reason", ""))
 
 print("\nFinal Answer:")
 print(result.get("answer"))
 
 print("\n===============================\n")
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
