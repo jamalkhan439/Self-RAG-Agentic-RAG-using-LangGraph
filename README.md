@@ -1,78 +1,52 @@
-# LangGraph RAG with Answer Verification
+# Faster Self-RAG
 
-A Python practice project that answers questions using an OpenAI chat model and a local PDF. It uses LangGraph to decide whether to retrieve documents, filter relevant chunks, generate an answer, and review it.
+- `SELF-RAG.py` answers from a PDF.
+- `SELF-RAG-WEB.py` adds Tavily for web questions and imports the same PDF workflow. Keep the two files together.
 
-## Features
+## Run locally
 
-- Loads a PDF with `PyPDFLoader`.
-- Splits text into chunks of 600 characters with 150 characters of overlap.
-- Creates OpenAI embeddings and stores them in an in-memory FAISS index.
-- Retrieves up to four chunks for a search query.
-- Checks document relevance before generating a document-based answer.
-- Checks whether the answer is supported by the retrieved context (IsSUP).
-- Checks whether the answer addresses the question (IsUSE).
-- Can revise answers and rewrite retrieval queries, with configured retry limits.
-- Prints the answer, source information, and execution details in the terminal.
+1. In PyCharm, select a fresh Python 3.12 interpreter so these dependencies do not change your other projects.
+2. From this folder, use that interpreter to run:
 
-General questions may take a direct-answer path without retrieval or the IsSUP/IsUSE checks. This is a learning project; model-based checks do not guarantee factual accuracy.
-
-## Setup
-
-1. Save the Python code as `rag.py` in your project folder, alongside `requirement.txt`.
-2. Install the dependencies:
-
-   ```bash
-   python -m pip install -r requirement.txt
+   ```powershell
+   python -m pip install -r requirements.txt
    ```
 
-3. Create a `.env` file in the project folder:
+3. Put the book at `documents/ML Book.pdf`, or pass `--pdf "D:\path\to\your.pdf"`. Create a `.env` beside the scripts:
 
    ```dotenv
-   OPENAI_API_KEY=your_openai_api_key_here
+   OPENAI_API_KEY=your_openai_key
+   # Required only when searching the web:
+   TAVILY_API_KEY=your_tavily_key
    ```
 
-4. Create a `documents` folder and place your PDF at:
+4. Run:
 
-   ```text
-   documents/ML Book.pdf
+   ```powershell
+   python self_rag.py --index-only
+   python self_rag.py "Who is the author of the book?" --stats
+   python self_rag_web.py "What are the latest news about machine learning?" --stats
    ```
 
-   Alternatively, update the path passed to `PyPDFLoader`.
+You can also press **Run** in PyCharm without arguments. The PDF script runs the author question; the web script runs the news question.
 
-5. Set `ChatOpenAI(model=...)` to an OpenAI model available to your API account that supports structured output. The pasted code currently specifies `gpt-5.6-luna`.
+## How it controls cost
 
-Keep `.env` and private PDFs out of your GitHub repository.
-
-## Required Corrections in the Pasted Code
-
-The supplied code has inconsistent field names. Before using the retrieval and verification path:
-
-- Rename `is_supported` to `issup` in both `State` and `IsSUPDecision`. The verification function, prompts, and routing currently use `issup`.
-- Rename `is_useful` to `isuse` in `State`. The usefulness function and routing currently use `isuse`.
-- Make `initial_state["retrieval_query"]` match the question, or set it to `""` so retrieval uses the original question. The sample currently pairs a machine-learning question with an unrelated refund-policy query.
-
-These notes describe corrections; this README does not modify the Python code.
-
-## Run
-
-Run from the project folder so the relative PDF path resolves correctly:
-
-```bash
-python rag.py
-```
-
-If your Python file has another name, use that filename instead.
-
-To ask a different question, edit `question` in `initial_state`. Keep `retrieval_query` empty or relevant to the same question.
-
-## Configuration
-
-| Setting | Current value |
+| Request | Usual provider work after building the index |
 | --- | --- |
-| Embedding model | `text-embedding-3-large` |
-| Retrieved chunks | `4` |
-| Maximum answer revisions | `3` |
-| Maximum query rewrites | `3` |
-| Graph recursion limit | `80` |
+| Book author, ISBN, or other title-page detail | One answer call if the opening pages are enough; no query embedding on this path |
+| Normal PDF question | One query embedding and one answer call |
+| PDF question without enough evidence | At most one additional answer call, only if broader retrieval finds different evidence; the query embedding is reused |
+| Web question | One Tavily basic search and one answer call if there are usable results; no PDF embedding |
+| `--verify` | One extra model call on a grounded answer; if it fails, the script returns no answer |
 
-The FAISS index is rebuilt when the script starts, so document embeddings are requested again on each run. OpenAI embedding and chat requests may incur API charges. The script does not currently provide a web interface or persistent conversation history.
+The initial PDF build embeds all chunks in batches. Later runs reuse vectors stored in `documents/.rag_cache/` (or `.rag_cache/` next to the selected PDF). Changing the PDF, embedding model, or chunk settings builds a new cache. The default embedding is `text-embedding-3-small`; set `RAG_EMBEDDING_MODEL=text-embedding-3-large` in `.env` to compare with the previous model. Keep `.env` and private documents and caches out of Git.
+
+The normal answer call decides whether the evidence is sufficient and provides quotes. Python checks that each quote is present in the cited source. This detects fabricated quotes or source IDs; it does not prove every claim is supported. Use `--verify` when that extra review is worth its cost.
+
+## Routing and measurement
+
+- `auto` keeps explicit book questions on the PDF. It routes common freshness cues such as “latest news” to the web in the web runner. It does not send failed PDF questions to Tavily.
+- Use `--source pdf` or `--source web` if auto selection misses your intent. Use `--source general` for an answer from the model's general knowledge, without retrieval.
+- `--stats` reports elapsed time, chat calls, query embeddings, web searches, and model-reported chat tokens. It also shows whether the PDF index was built or cached. Chat token counts exclude embedding tokens and Tavily credits.
+- Before serving real users, measure answer quality, abstentions, latency, and actual provider usage on your own questions. Run both entry points against your real PDF and keys. For an API service, create one `Rag` instance per worker, warm the index on startup, and expose only the answer, citations, and status from `Rag.ask()`. The full graph state also contains retrieval context.
